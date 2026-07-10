@@ -60,19 +60,48 @@ export default function MenuScreen() {
     if (!activeStore) return;
     try {
       Alert.alert('Exporting', 'Preparing your data...');
-      
-      const { data: items } = await supabase.from('items').select('*').eq('store_id', activeStore.id);
-      const { data: parties } = await supabase.from('parties').select('*').eq('store_id', activeStore.id);
-      const { data: txns } = await supabase.from('transactions').select('*').eq('store_id', activeStore.id);
-      
+
+      const [{ data: items }, { data: parties }, { data: txns }] = await Promise.all([
+        supabase.from('items').select('*').eq('store_id', activeStore.id).order('name'),
+        supabase.from('parties').select('*').eq('store_id', activeStore.id).order('name'),
+        supabase.from('transactions').select('*').eq('store_id', activeStore.id).order('date'),
+      ]);
+
+      // Resolve party names so the Transactions sheet carries a readable name
+      // (a raw row only has party_id) — without this, re-import loses the party
+      // link and re-exports it blank.
+      const partyNameById = new Map<string, string>((parties ?? []).map((p: any) => [p.id, p.name]));
+      const txnRows = (txns ?? []).map((t: any) => ({
+        ...t,
+        party_name: t.party_id ? (partyNameById.get(t.party_id) ?? '') : '',
+      }));
+
+      // Line items, tagged with invoice_no + type so the importer can match them
+      // back to their transaction. Fetched in chunks to stay under URL limits.
+      const txnMetaById = new Map<string, { invoice_no: string; type: string }>(
+        (txns ?? []).map((t: any) => [t.id, { invoice_no: t.invoice_no, type: t.type }])
+      );
+      const txnIds = (txns ?? []).map((t: any) => t.id);
+      const txnItemRows: any[] = [];
+      for (let i = 0; i < txnIds.length; i += 200) {
+        const chunk = txnIds.slice(i, i + 200);
+        const { data: lineItems } = await supabase
+          .from('transaction_items').select('*').in('txn_id', chunk);
+        for (const li of lineItems ?? []) {
+          const meta = txnMetaById.get(li.txn_id) ?? { invoice_no: '', type: '' };
+          txnItemRows.push({ invoice_no: meta.invoice_no, type: meta.type, ...li });
+        }
+      }
+
       const wb = XLSX.utils.book_new();
       if (items && items.length > 0) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(items), 'Items');
       if (parties && parties.length > 0) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(parties), 'Parties');
-      if (txns && txns.length > 0) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(txns), 'Transactions');
-      
+      if (txnRows.length > 0) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(txnRows), 'Transactions');
+      if (txnItemRows.length > 0) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(txnItemRows), 'Transaction Items');
+
       const b64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
       const uri = FileSystem.documentDirectory + `${activeStore.name}_Backup.xlsx`;
-      
+
       await FileSystem.writeAsStringAsync(uri, b64, { encoding: FileSystem.EncodingType.Base64 });
       await Sharing.shareAsync(uri);
     } catch (e: any) {
@@ -122,7 +151,14 @@ export default function MenuScreen() {
             inclusive_tax: (r['Inclusive Tax'] || '').toLowerCase() === 'yes' ? true : (r['inclusive_tax'] ?? false),
           };
           
-          const { error } = await supabase.from('items').upsert(itemData, { onConflict: 'store_id,name' });
+          // Case-insensitive find-or-update so we never create a duplicate item,
+          // even if the DB lacks a unique (store_id, name) constraint or the name
+          // differs only by case/whitespace from an existing row.
+          const { data: existingItem } = await supabase.from('items')
+            .select('id').eq('store_id', activeStore.id).ilike('name', name).limit(1).maybeSingle();
+          const { error } = existingItem
+            ? await supabase.from('items').update(itemData).eq('id', existingItem.id)
+            : await supabase.from('items').insert(itemData);
           if (!error) importedItems++;
         }
       }
@@ -151,7 +187,12 @@ export default function MenuScreen() {
             opening_balance: Number(r['Opening Balance (₹)'] ?? r['opening_balance']) || 0,
           };
           
-          const { error } = await supabase.from('parties').upsert(partyData, { onConflict: 'store_id,name' });
+          // Case-insensitive find-or-update so re-importing never duplicates a party.
+          const { data: existingParty } = await supabase.from('parties')
+            .select('id').eq('store_id', activeStore.id).ilike('name', name).limit(1).maybeSingle();
+          const { error } = existingParty
+            ? await supabase.from('parties').update(partyData).eq('id', existingParty.id)
+            : await supabase.from('parties').insert(partyData);
           if (!error) importedParties++;
         }
       }
@@ -174,7 +215,7 @@ export default function MenuScreen() {
             const partyName = (r['Party Name'] || r['party_name'] || '').toString().trim();
             if (partyName) {
               const { data: pRes } = await supabase.from('parties')
-                .select('id').eq('store_id', activeStore.id).ilike('name', partyName).limit(1).single();
+                .select('id').eq('store_id', activeStore.id).ilike('name', partyName).limit(1).maybeSingle();
               if (pRes) partyId = pRes.id;
             }
 
@@ -185,7 +226,7 @@ export default function MenuScreen() {
 
             // Check if transaction already exists
             const { data: existing } = await supabase.from('transactions')
-              .select('id').eq('store_id', activeStore.id).eq('invoice_no', invoiceNo).eq('type', type).limit(1).single();
+              .select('id').eq('store_id', activeStore.id).eq('invoice_no', invoiceNo).eq('type', type).limit(1).maybeSingle();
 
             if (existing) {
               // UPDATE
@@ -241,7 +282,7 @@ export default function MenuScreen() {
 
             // Resolve transaction
             const { data: txnRes } = await supabase.from('transactions')
-              .select('id').eq('store_id', activeStore.id).eq('invoice_no', invoiceNo).eq('type', type).limit(1).single();
+              .select('id').eq('store_id', activeStore.id).eq('invoice_no', invoiceNo).eq('type', type).limit(1).maybeSingle();
             if (!txnRes) continue;
 
             // Clear existing items for this transaction before inserting new ones
@@ -255,7 +296,7 @@ export default function MenuScreen() {
             const itemName = (r['Item Name'] || r['item_name'] || '').toString().trim();
             if (itemName) {
               const { data: iRes } = await supabase.from('items')
-                .select('id').eq('store_id', activeStore.id).ilike('name', itemName).limit(1).single();
+                .select('id').eq('store_id', activeStore.id).ilike('name', itemName).limit(1).maybeSingle();
               if (iRes) itemId = iRes.id;
             }
 

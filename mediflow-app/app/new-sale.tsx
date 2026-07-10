@@ -43,15 +43,21 @@ export default function NewSaleScreen() {
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
 
   useEffect(() => {
-    // Generate invoice number
+    // Generate invoice number from the highest existing number (not the row
+    // count — count collides after any delete and across devices, creating
+    // duplicate invoice numbers).
     const genInvoice = async () => {
       if (!activeStore?.id) return;
-      const { count } = await supabase
+      const { data: last } = await supabase
         .from('transactions')
-        .select('*', { count: 'exact', head: true })
+        .select('invoice_no')
         .eq('store_id', activeStore.id)
-        .eq('type', 'sale');
-      setInvoiceNo(String((count ?? 0) + 1).padStart(6, '0'));
+        .eq('type', 'sale')
+        .order('invoice_no', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      const lastNum = last?.invoice_no ? parseInt(String(last.invoice_no).replace(/\D/g, ''), 10) : 0;
+      setInvoiceNo(String((Number.isFinite(lastNum) ? lastNum : 0) + 1).padStart(6, '0'));
     };
     genInvoice();
   }, [activeStore?.id]);
@@ -116,24 +122,38 @@ export default function NewSaleScreen() {
       const paidAmount = paymentType === 'credit' ? 0 : grandTotal;
       const status = paymentType === 'credit' ? 'unpaid' : 'paid';
 
-      const { data: txn, error: txnErr } = await supabase
-        .from('transactions')
-        .insert({
-          store_id: activeStore.id,
-          invoice_no: invoiceNo,
-          date,
-          party_id: selectedParty?.id ?? null,
-          total_amount: grandTotal,
-          paid_amount: paidAmount,
-          balance_due: grandTotal - paidAmount,
-          type: 'sale',
-          payment_type: paymentType,
-          status,
-        })
-        .select('id')
-        .single();
-
-      if (txnErr) throw txnErr;
+      // Insert the transaction, retrying with a bumped invoice number if the
+      // unique (store_id, invoice_no, type) constraint rejects a collision
+      // (e.g. another device just used the same number).
+      let attemptNo = invoiceNo;
+      let txn: { id: string } | null = null;
+      for (let tries = 0; tries < 5; tries++) {
+        const { data, error } = await supabase
+          .from('transactions')
+          .insert({
+            store_id: activeStore.id,
+            invoice_no: attemptNo,
+            date,
+            party_id: selectedParty?.id ?? null,
+            total_amount: grandTotal,
+            paid_amount: paidAmount,
+            balance_due: grandTotal - paidAmount,
+            type: 'sale',
+            payment_type: paymentType,
+            status,
+          })
+          .select('id')
+          .single();
+        if (!error) { txn = data; break; }
+        if (error.code === '23505') {
+          const n = parseInt(attemptNo.replace(/\D/g, ''), 10) || 0;
+          attemptNo = String(n + 1).padStart(6, '0');
+          continue;
+        }
+        throw error;
+      }
+      if (!txn) throw new Error('Could not assign a unique invoice number. Please try again.');
+      if (attemptNo !== invoiceNo) setInvoiceNo(attemptNo);
 
       // Insert line items
       const lineItems = cart.map(c => ({
@@ -161,7 +181,7 @@ export default function NewSaleScreen() {
           .eq('id', c.item.id);
       }
 
-      Alert.alert('✅ Sale Saved', `Invoice #${invoiceNo} saved successfully!`, [
+      Alert.alert('✅ Sale Saved', `Invoice #${attemptNo} saved successfully!`, [
         { text: 'OK', onPress: () => router.back() },
       ]);
     } catch (e: any) {
